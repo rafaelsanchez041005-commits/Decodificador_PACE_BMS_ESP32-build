@@ -1,12 +1,23 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Preferences.h>
 
 // ===================================
-// CONFIGURACIÓN WI-FI (AP TELÉFONO) Y BMS REAL
+// CONFIGURACIÓN WI-FI Y BMS REAL
 // ===================================
-const char* WIFI_SSID = "RASM";
-const char* WIFI_PASS = "12345678";
+// Credenciales por defecto: solo se usan si Preferences no tiene nada guardado.
+const char* WIFI_SSID_DEFAULT = "RASM";
+const char* WIFI_PASS_DEFAULT = "12345678";
+
+// Punto de acceso de respaldo cuando no se logra conectar en 15 s.
+const char* WIFI_AP_SSID = "PACE_BMS_AP";
+const char* WIFI_AP_PASS = "12345678";
+
+Preferences prefs;
+String wifiSsid;
+String wifiPass;
+bool apMode = false;
 
 // false = lee el BMS real por Serial2 (GPIO 16 RX2 / GPIO 17 TX2)
 #define USE_TEST_FRAME false
@@ -380,6 +391,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <div class="wrap">
     <h1>Monitor PACE BMS (ESP32)</h1>
     <div class="status" id="st">Cargando...</div>
+    <!--WIFI_LINK-->
     <div class="grid" id="pack"></div>
     <h2>Celdas</h2>
     <div class="cells" id="cells"></div>
@@ -431,17 +443,133 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-void handleRoot() {
-  server.send_P(200, "text/html", INDEX_HTML);
+const char WIFI_PAGE_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Wi-Fi - Monitor PACE BMS</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:16px; }
+    .wrap { max-width:420px; margin:40px auto; }
+    h1 { font-size:1.3rem; margin:0 0 6px; }
+    p { color:#94a3b8; font-size:0.9rem; line-height:1.45; }
+    label { display:block; font-size:0.8rem; color:#94a3b8; margin:14px 0 6px; }
+    input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #334155; background:#1e293b; color:#e2e8f0; font-size:1rem; }
+    button { width:100%; margin-top:20px; padding:12px; border:0; border-radius:8px; background:#2563eb; color:#fff; font-size:1rem; font-weight:600; cursor:pointer; }
+    .msg { background:#1e293b; border:1px solid #334155; border-radius:8px; padding:12px; font-size:0.9rem; margin:14px 0 0; }
+    .ok { color:#4ade80; }
+    .err { color:#f87171; }
+  </style>
+</head>
+<body>
+  <div class="wrap">{{BODY}}</div>
+</body>
+</html>
+)rawliteral";
+
+String htmlEscape(const String &in) {
+  String out;
+  out.reserve(in.length());
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      default: out += c;
+    }
+  }
+  return out;
 }
 
-void connectWiFi() {
+String renderWifiPage(const String &body) {
+  String html = FPSTR(WIFI_PAGE_HTML);
+  html.replace("{{BODY}}", body);
+  return html;
+}
+
+String wifiFormBody(const String &mensaje) {
+  String b;
+  b += "<h1>Configurar Wi-Fi</h1>";
+  b += "<p>Introduce el nombre y la contraseña de tu red. El ESP32 se reiniciará y se conectará con estos datos.</p>";
+  b += mensaje;
+  b += "<form method=\"POST\" action=\"/save-wifi\">";
+  b += "<label for=\"ssid\">SSID (nombre de la red)</label>";
+  b += "<input id=\"ssid\" name=\"ssid\" maxlength=\"32\" required value=\"" + htmlEscape(wifiSsid) + "\" autocomplete=\"off\">";
+  b += "<label for=\"pass\">Password</label>";
+  b += "<input id=\"pass\" name=\"pass\" type=\"password\" maxlength=\"64\" autocomplete=\"off\">";
+  b += "<button type=\"submit\">Guardar y reiniciar</button>";
+  b += "</form>";
+  return b;
+}
+
+void handleRoot() {
+  if (apMode) {
+    server.send(200, "text/html", renderWifiPage(wifiFormBody("")));
+    return;
+  }
+
+  String html = FPSTR(INDEX_HTML);
+  html.replace("<!--WIFI_LINK-->",
+               "<div style=\"margin:-8px 0 16px\"><a href=\"/wifi\" "
+               "style=\"color:#64748b;font-size:0.8rem;text-decoration:none\">Cambiar red Wi-Fi</a></div>");
+  server.send(200, "text/html", html);
+}
+
+void handleWifiPage() {
+  server.send(200, "text/html", renderWifiPage(wifiFormBody("")));
+}
+
+void handleSaveWifi() {
+  String ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  ssid.trim();
+
+  if (ssid.length() == 0) {
+    String msg = "<div class=\"msg err\">El SSID no puede estar vacío.</div>";
+    server.send(400, "text/html", renderWifiPage(wifiFormBody(msg)));
+    return;
+  }
+
+  prefs.begin("wifi", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.end();
+
+  Serial.print("Nuevas credenciales guardadas para: ");
+  Serial.println(ssid);
+
+  String body;
+  body += "<h1 class=\"ok\">Wi-Fi guardado</h1>";
+  body += "<p>El ESP32 se está reiniciando para conectarse a <b>" + htmlEscape(ssid) + "</b>.</p>";
+  body += "<p>Si conecta, entra a <b>http://IP-DEL-ESP32/</b> desde la misma red.</p>";
+  body += "<p>Si no conecta, volverá a aparecer el punto de acceso <b>PACE_BMS_AP</b>.</p>";
+  server.send(200, "text/html", renderWifiPage(body));
+
+  delay(1500);
+  ESP.restart();
+}
+
+void loadWifiCredentials() {
+  prefs.begin("wifi", true);
+  wifiSsid = prefs.getString("ssid", WIFI_SSID_DEFAULT);
+  wifiPass = prefs.getString("pass", WIFI_PASS_DEFAULT);
+  prefs.end();
+
+  Serial.print("Credenciales cargadas para la red: ");
+  Serial.println(wifiSsid);
+}
+
+bool connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
 
   Serial.print("Conectando a Wi-Fi ");
-  Serial.print(WIFI_SSID);
+  Serial.print(wifiSsid);
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
     delay(500);
@@ -452,9 +580,23 @@ void connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("Conectado. IP del ESP32: http://");
     Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("No se pudo conectar aun; reintentara en segundo plano.");
+    return true;
   }
+
+  Serial.println("No se pudo conectar en 15 s.");
+  return false;
+}
+
+void startAccessPoint() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+  WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+  apMode = true;
+
+  Serial.print("Modo AP activo. Red: ");
+  Serial.print(WIFI_AP_SSID);
+  Serial.print(" | Abre http://");
+  Serial.println(WiFi.softAPIP());
 }
 
 unsigned long tiempoAnterior = 0;
@@ -466,10 +608,16 @@ void setup() {
   delay(500);
 
   Serial.println("\nDECODIFICADOR PACE BMS - ESP32 WEB");
-  connectWiFi();
+
+  loadWifiCredentials();
+  if (!connectWiFi()) {
+    startAccessPoint();
+  }
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/bms", HTTP_GET, handleApiBms);
+  server.on("/wifi", HTTP_GET, handleWifiPage);
+  server.on("/save-wifi", HTTP_POST, handleSaveWifi);
   server.begin();
   Serial.println("Servidor HTTP iniciado en puerto 80.");
 }
